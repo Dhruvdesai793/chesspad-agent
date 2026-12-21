@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.bak
+moves.jsonl
+duel-*.pgn
+.DS_Store
+.env
+.env.*

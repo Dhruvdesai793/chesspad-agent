@@ -1,0 +1,1 @@
+"""ChessPad lab."""
