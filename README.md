@@ -92,3 +92,7 @@ chosen line's White-relative score components. Only the move and expected ply go
 - `python -m workshop reset` backs up my_agent.py to a timestamped .bak file beside it and restores
   the starter. It leaves PGNs and moves.jsonl alone. Backups may contain your work.
 - The external chess package is GPL-3.0-or-later and installed separately. The supplied Ridge V2 weights are bundled. The training dataset is external.
+
+## License
+
+The DSC participant scaffold is available under the [MIT License](LICENSE). Teams entering the ChessPad competition must follow the [competition rules](RULES.md).
