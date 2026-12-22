@@ -55,9 +55,9 @@ def _exposure(board, square, owner):
 
 
 def _pressure(before, after, mover, destination):
-    """Compare surviving targets to detect discoveries, removal of guards and rescues."""
-    threats = rescues = exposed = 0
-    pieces = after.occupied & ~(after.pawns | after.kings | chess.BB_SQUARES[destination])
+    """Reward answered attacks and penalize tactical exposure left behind."""
+    threats = rescues = exposed = enemy_relief = 0
+    pieces = after.occupied & ~after.kings & ~chess.BB_SQUARES[destination]
     for sq in chess.scan_forward(pieces):
         owner = after.color_at(sq)
         if before.color_at(sq) != owner:  # Castling rook
@@ -65,12 +65,19 @@ def _pressure(before, after, mover, destination):
         if not (before.is_attacked_by(not owner, sq) or after.is_attacked_by(not owner, sq)):
             continue
         delta = _exposure(after, sq, owner) - _exposure(before, sq, owner)
+        if delta == 0:
+            continue
+        points = min(6, max(1, abs(delta) // 5))
         if owner == mover:
-            exposed = max(exposed, delta)
-            rescues = max(rescues, -delta)
+            if delta > 0:
+                exposed += points
+            else:
+                rescues += points
         elif delta > 0:
-            threats += min(6, 1 + delta // 3)
-    return min(10, threats) + rescues // 4 - exposed // 2
+            threats += points
+        else:
+            enemy_relief += points
+    return min(12, threats * 2) + min(8, rescues) - min(10, exposed) - min(8, enemy_relief)
 
 
 def _new_pins(before, after, attacker):
@@ -138,6 +145,22 @@ def _fork_targets(after, move, mover):
                or _exposure(after, target, not mover) > 0)
 
 
+def _fork_pressure(board, attacker):
+    """Measure one-move fork threats by either side against valuable pieces."""
+    enemy_targets = board.occupied_co[not attacker] & ~board.pawns
+    pressure = 0
+    for origin in chess.scan_forward(board.occupied_co[attacker]):
+        attacked = (
+            board.attacks_mask(origin)
+            & board.pin_mask(attacker, origin)
+            & enemy_targets
+        )
+        count = attacked.bit_count()
+        if count >= 2:
+            pressure += min(6, 2 * count)
+    return min(18, pressure)
+
+
 def tactics(board, move):
     """Score captures and newly created forcing threats without searching replies."""
     mover = board.turn
@@ -173,15 +196,23 @@ def tactics(board, move):
         forcing += 6 if len(after.checkers()) == 1 else 12
     if _fork_targets(after, move, mover) >= 2:
         forcing += 10
-    if _new_pins(board, after, mover):
-        forcing += 4
-    if _skewer_pairs(after, mover) - _skewer_pairs(board, mover):
-        forcing += 4
+    own_pins = _new_pins(board, after, mover)
+    enemy_pins = _new_pins(board, after, not mover)
+    forcing += min(6, 3 * len(own_pins)) - min(6, 3 * len(enemy_pins))
+
+    own_skewers = _skewer_pairs(after, mover) - _skewer_pairs(board, mover)
+    enemy_skewers = _skewer_pairs(after, not mover) - _skewer_pairs(board, not mover)
+    forcing += min(6, 3 * len(own_skewers)) - min(8, 4 * len(enemy_skewers))
+
+    old_enemy_forks = _fork_pressure(board, not mover)
+    new_enemy_forks = _fork_pressure(after, not mover)
+    forcing += min(10, max(0, old_enemy_forks - new_enemy_forks))
+    forcing -= min(10, max(0, new_enemy_forks - old_enemy_forks))
 
     # Discount motifs created by a piece that can be taken cheaply.
     score += forcing // 3 if risk > gain // 25 else forcing
     score += _pressure(board, after, mover, move.to_square)
-    return min(score, 26 + min(risk, gain // 25))
+    return max(-26, min(score, 26 + min(risk, gain // 25)))
 
 
 def safety(after, move, mover):
