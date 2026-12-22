@@ -1,30 +1,218 @@
-"""Edit this file. Scores use centipawns (100 = one pawn)."""
+"""ChessPad strategy. Scores are deterministic priorities in centipawn-like units."""
 import chess
-from workshop.helpers import captures, threatened, center, developed
+from workshop.helpers import center, developed
 
-# Each weight is 0 to 5. Votes order moves and adjust their score by up to 40 cp.
-WEIGHTS = dict(tactics=2, safety=2, development=1)
+# Tactical and safety advice receive equal weight. This balances new threats
+# against the material exposed by the move that creates them.
+WEIGHTS = dict(tactics=3, safety=3, development=1)
 PREDICT = True
 ENDGAME = True
 
+_PIECE_VALUE = {
+    chess.PAWN: 100,
+    chess.KNIGHT: 300,
+    chess.BISHOP: 325,
+    chess.ROOK: 500,
+    chess.QUEEN: 900,
+    chess.KING: 20000,
+}
+_RAY_DIRECTIONS = {
+    chess.BISHOP: ((1, 1), (1, -1), (-1, 1), (-1, -1)),
+    chess.ROOK: ((1, 0), (-1, 0), (0, 1), (0, -1)),
+    chess.QUEEN: (
+        (1, 1), (1, -1), (-1, 1), (-1, -1),
+        (1, 0), (-1, 0), (0, 1), (0, -1),
+    ),
+}
+
+
+def _value_at(board, square):
+    """Return the material value on square, or zero when it is empty."""
+    piece_type = board.piece_type_at(square)
+    return _PIECE_VALUE.get(piece_type, 0)
+
+
+def _support(board, color, target):
+    """Discard absolutely pinned pieces unless the target lies on the pin ray."""
+    bit = chess.BB_SQUARES[target]
+    return [sq for sq in board.attackers(color, target)
+            if board.pin_mask(color, sq) & bit]
+
+
+def _exposure(board, square, owner):
+    """Static exchange risk in priority points. A cheap attack can beat support."""
+    if board.piece_type_at(square) == chess.KING:
+        return 0
+    attacks = _support(board, not owner, square)
+    if not attacks:
+        return 0
+    guards = _support(board, owner, square)
+    value = _value_at(board, square)
+    cheapest = min(_value_at(board, sq) for sq in attacks)
+    if not guards or len(attacks) > len(guards):
+        return min(32, 4 + value // 25)
+    return min(32, max(0, value - cheapest) // 30)
+
+
+def _pressure(before, after, mover, destination):
+    """Compare surviving targets to detect discoveries, removal of guards and rescues."""
+    threats = rescues = exposed = 0
+    pieces = after.occupied & ~(after.pawns | after.kings | chess.BB_SQUARES[destination])
+    for sq in chess.scan_forward(pieces):
+        owner = after.color_at(sq)
+        if before.color_at(sq) != owner:  # Castling rook
+            continue
+        if not (before.is_attacked_by(not owner, sq) or after.is_attacked_by(not owner, sq)):
+            continue
+        delta = _exposure(after, sq, owner) - _exposure(before, sq, owner)
+        if owner == mover:
+            exposed = max(exposed, delta)
+            rescues = max(rescues, -delta)
+        elif delta > 0:
+            threats += min(6, 1 + delta // 3)
+    return min(10, threats) + rescues // 4 - exposed // 2
+
+
+def _new_pins(before, after, attacker):
+    """Find enemy pieces newly pinned to their king by the candidate move."""
+    enemy = not attacker
+    result = []
+    for square in chess.SquareSet(after.occupied_co[enemy]):
+        if after.piece_type_at(square) == chess.KING:
+            continue
+        if after.is_pinned(enemy, square) and not before.is_pinned(enemy, square):
+            result.append(square)
+    return result
+
+
+def _skewer_pairs(board, attacker):
+    """Find aligned enemy pieces with a higher-value piece in front."""
+    enemy = not attacker
+    pairs = set()
+    for piece_type, directions in _RAY_DIRECTIONS.items():
+        for origin in board.pieces(piece_type, attacker):
+            origin_file = chess.square_file(origin)
+            origin_rank = chess.square_rank(origin)
+            for file_step, rank_step in directions:
+                file_index = origin_file + file_step
+                rank_index = origin_rank + rank_step
+                first_enemy = None
+                while 0 <= file_index < 8 and 0 <= rank_index < 8:
+                    square = chess.square(file_index, rank_index)
+                    occupant = board.piece_at(square)
+                    if occupant is not None:
+                        if occupant.color != enemy:
+                            break
+                        if first_enemy is None:
+                            first_enemy = square
+                        else:
+                            front_value = _value_at(board, first_enemy)
+                            rear_value = _value_at(board, square)
+                            if front_value > rear_value:
+                                pairs.add((origin, first_enemy, square))
+                            break
+                    file_index += file_step
+                    rank_index += rank_step
+    return pairs
+
+
+def _is_recapture(board, move):
+    """Recognize a capture back onto the square of the previous capture."""
+    if not board.move_stack or not board.is_capture(move):
+        return False
+    previous_move = board.peek()
+    if previous_move.to_square != move.to_square:
+        return False
+    previous_position = board.copy(stack=1)
+    previous_position.pop()
+    return previous_position.is_capture(previous_move)
+
+
+def _fork_targets(after, move, mover):
+    """Count valuable enemy targets attacked by the moved piece itself."""
+    sq = move.to_square
+    attacks = after.attacks_mask(sq) & after.pin_mask(mover, sq)
+    targets = attacks & after.occupied_co[not mover] & ~after.pawns
+    return sum(1 for target in chess.scan_forward(targets)
+               if after.piece_type_at(target) == chess.KING
+               or _exposure(after, target, not mover) > 0)
+
 
 def tactics(board, move):
-    """Before moving, +30 priority points for a legal capture like exd5."""
-    return 30 if move in captures(board) else 0
+    """Score captures and newly created forcing threats without searching replies."""
+    mover = board.turn
+    after = board.copy(stack=False)
+    captured_value = 0
+    if board.is_capture(move):
+        victim_square = move.to_square
+        if board.is_en_passant(move):
+            victim_square += -8 if mover == chess.WHITE else 8
+        captured_value = _value_at(board, victim_square)
+
+    after.push(move)
+    if after.is_checkmate():
+        return 26
+
+    # Credit material modestly since the search already sees the capture.
+    gain = captured_value
+    if move.promotion:
+        gain += _PIECE_VALUE[move.promotion] - _PIECE_VALUE[chess.PAWN]
+    score = min(18, 3 + gain // 50) if gain else 0
+    if captured_value and _is_recapture(board, move):
+        score += 2
+
+    risk = _exposure(after, move.to_square, mover)
+    if gain:
+        # Offset the safety penalty when the captured material covers the risk.
+        score += min(risk, gain // 25)
+    old_risk = _exposure(board, move.from_square, mover)
+    score += min(5, max(0, old_risk - risk) // 3)
+
+    forcing = 0
+    if after.is_check():
+        forcing += 6 if len(after.checkers()) == 1 else 12
+    if _fork_targets(after, move, mover) >= 2:
+        forcing += 10
+    if _new_pins(board, after, mover):
+        forcing += 4
+    if _skewer_pairs(after, mover) - _skewer_pairs(board, mover):
+        forcing += 4
+
+    # Discount motifs created by a piece that can be taken cheaply.
+    score += forcing // 3 if risk > gain // 25 else forcing
+    score += _pressure(board, after, mover, move.to_square)
+    return min(score, 26 + min(risk, gain // 25))
 
 
 def safety(after, move, mover):
-    """After moving, -25 priority points for landing on an attacked square like f7."""
-    return -25 if threatened(after, move.to_square, mover) else 0
+    """Charge for the moved piece's exposure, including pinned defenders."""
+    return -_exposure(after, move.to_square, mover)
 
 
 def development(after, move, mover):
-    """After moving, +12 priority points for occupying a center square like e4."""
-    return 12 if move.to_square in center else 0
+    """Encourage early activation while major pieces remain."""
+    sq = move.to_square
+    points = 8 if sq in center else 0
+    home = 0 if mover else 7
+    if after.queens and after.piece_type_at(sq) in (chess.KNIGHT, chess.BISHOP):
+        if chess.square_rank(move.from_square) == home and chess.square_rank(sq) != home:
+            points += 10
+    return points
+
+
+def _side_bonus(board, color):
+    """Cheap leaf features. Phase out development as heavy pieces disappear."""
+    phase = min(4, 2 * board.queens.bit_count() + board.rooks.bit_count())
+    score = 2 * phase * developed(board, color)
+    if (board.bishops & board.occupied_co[color]).bit_count() >= 2:
+        score += 12
+    pieces = board.occupied_co[color] & ~(board.pawns | board.kings)
+    for sq in chess.scan_forward(pieces):
+        if board.is_attacked_by(not color, sq) and not board.is_attacked_by(color, sq):
+            score -= min(18, _value_at(board, sq) // 30)
+    return score
 
 
 def position_bonus(board):
-    """White minus Black at a search leaf. One extra developed minor adds 10 cp."""
-    # Exercise: what if a minor is attacked and has no defender?
-    # Use board.pieces(chess.KNIGHT, color) and board.is_attacked_by(color, sq).
-    return 10 * (developed(board, chess.WHITE) - developed(board, chess.BLACK))
+    """White-relative adjustment to the supplied blended evaluation."""
+    return _side_bonus(board, chess.WHITE) - _side_bonus(board, chess.BLACK)
