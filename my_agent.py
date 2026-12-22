@@ -161,6 +161,82 @@ def _fork_pressure(board, attacker):
     return min(18, pressure)
 
 
+def _revealed_slider_targets(before, after, attacker):
+    """Find valuable enemy targets newly exposed by an unmoved friendly slider."""
+    enemy = not attacker
+    revealed = set()
+    for piece_type in _RAY_DIRECTIONS:
+        origins = before.pieces(piece_type, attacker) & after.pieces(piece_type, attacker)
+        for origin in chess.SquareSet(origins):
+            old_attacks = before.attacks_mask(origin)
+            new_attacks = after.attacks_mask(origin)
+            targets = (
+                new_attacks & ~old_attacks & after.occupied_co[enemy]
+                & after.pin_mask(attacker, origin)
+            )
+            for target in chess.scan_forward(targets):
+                if after.piece_type_at(target) == chess.KING or _value_at(after, target) >= 300:
+                    revealed.add(target)
+    return revealed
+
+
+def _defender_pressure(before, after, attacker):
+    """Reward attacking a sole defender or reducing support for a valuable target."""
+    enemy = not attacker
+    score = 0
+    common_targets = before.occupied_co[enemy] & after.occupied_co[enemy]
+    for target in chess.scan_forward(common_targets):
+        value = _value_at(after, target)
+        if value < 300 and after.piece_type_at(target) != chess.KING:
+            continue
+
+        old_attackers = set(_support(before, attacker, target))
+        new_attackers = set(_support(after, attacker, target))
+        old_guards = set(_support(before, enemy, target))
+        new_guards = set(_support(after, enemy, target))
+        value_bonus = min(2, value // 700)
+
+        if len(new_attackers) > len(old_attackers) and len(new_guards) < len(old_guards):
+            score += 1 + value_bonus
+
+        # Pressure on a unique guard can overload or deflect it even before
+        # the protected target itself becomes capturable.
+        if len(old_guards) == 1:
+            guard = next(iter(old_guards))
+            if guard in new_guards:
+                new_guard_attackers = _support(after, attacker, guard)
+                old_guard_attackers = _support(before, attacker, guard)
+                if new_guard_attackers and not old_guard_attackers:
+                    score += 1 + value_bonus
+
+        if score >= 6:
+            return 6
+    return min(6, score)
+
+
+def _previous_move_was_capture(board):
+    """Check the previous move using its actual pre-move position."""
+    if not board.move_stack:
+        return False
+    previous_move = board.peek()
+    previous_position = board.copy(stack=1)
+    previous_position.pop()
+    return previous_position.is_capture(previous_move)
+
+
+def _has_safe_escape(board, square, color):
+    """Return whether a non-king piece has an unattacked legal-ray escape."""
+    destinations = (
+        board.attacks_mask(square)
+        & board.pin_mask(color, square)
+        & ~board.occupied_co[color]
+    )
+    for destination in chess.scan_forward(destinations):
+        if not _support(board, not color, destination):
+            return True
+    return False
+
+
 def tactics(board, move):
     """Score captures and newly created forcing threats without searching replies."""
     mover = board.turn
@@ -209,15 +285,39 @@ def tactics(board, move):
     forcing += min(10, max(0, old_enemy_forks - new_enemy_forks))
     forcing -= min(10, max(0, new_enemy_forks - old_enemy_forks))
 
-    # Discount motifs created by a piece that can be taken cheaply.
-    score += forcing // 3 if risk > gain // 25 else forcing
+    # A quiet move can clear a ray or reveal a latent attack by a slider.
+    revealed_targets = _revealed_slider_targets(board, after, mover)
+    if revealed_targets:
+        revealed_value = sum(
+            2 if after.piece_type_at(square) == chess.KING
+            else 1 + min(2, _value_at(after, square) // 500)
+            for square in revealed_targets
+        )
+        forcing += min(7, revealed_value)
+
+    # Removal, interference, deflection and overload all change the support
+    # relationships around valuable targets or their unique defenders.
+    forcing += _defender_pressure(board, after, mover)
+
+    # Give a small tempo credit to a forcing in-between move after a capture.
+    if not board.is_capture(move) and forcing > 0 and _previous_move_was_capture(board):
+        forcing += min(3, 1 + forcing // 8)
+
+    # Safety is scored separately, so retain tactical credit for sound
+    # sacrifices and forcing moves. Search evaluates their actual outcomes.
+    score += forcing
     score += _pressure(board, after, mover, move.to_square)
     return max(-26, min(score, 26 + min(risk, gain // 25)))
 
 
 def safety(after, move, mover):
     """Charge for the moved piece's exposure, including pinned defenders."""
-    return -_exposure(after, move.to_square, mover)
+    square = move.to_square
+    exposure = _exposure(after, square, mover)
+    if exposure and after.piece_type_at(square) not in (chess.KING, chess.PAWN):
+        if not _has_safe_escape(after, square, mover):
+            exposure = min(40, exposure + 3)
+    return -exposure
 
 
 def development(after, move, mover):
@@ -239,8 +339,9 @@ def _side_bonus(board, color):
         score += 12
     pieces = board.occupied_co[color] & ~(board.pawns | board.kings)
     for sq in chess.scan_forward(pieces):
-        if board.is_attacked_by(not color, sq) and not board.is_attacked_by(color, sq):
-            score -= min(18, _value_at(board, sq) // 30)
+        exposure = _exposure(board, sq, color)
+        if exposure:
+            score -= min(18, 2 + exposure // 2)
     return score
 
 
